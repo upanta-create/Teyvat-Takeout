@@ -1,5 +1,7 @@
 import express from "express";
 import cors from "cors";
+import crypto from "crypto";
+import os from "os";
 import mongoose from "mongoose";
 import "dotenv/config";
 import { connectDB } from "./config/db.js";
@@ -10,6 +12,7 @@ import orderRouter from "./routes/orderRoute.js";
 import reviewRouter from "./routes/reviewRoute.js";
 import categoryRouter from "./routes/categoryRoute.js";
 import { streamGridFSImage } from "./utils/gridfs.js";
+import redisClient, { pingRedis } from "./utils/cache.js";
 import logger from "./utils/logger.js";
 import { metricsMiddleware, register } from "./middleware/metrics.js";
 import { swaggerUi, swaggerSpec } from "./utils/swagger.js";
@@ -22,6 +25,14 @@ const port = process.env.PORT || 4000;
 app.use(express.json());
 app.use(cors());
 
+// Support & Incident Correlation Middleware (X-Request-Id)
+app.use((req, res, next) => {
+  const requestId = req.headers["x-request-id"] || crypto.randomUUID();
+  req.requestId = requestId;
+  res.setHeader("X-Request-Id", requestId);
+  next();
+});
+
 // Prometheus RED Metrics Instrumentation Middleware
 app.use(metricsMiddleware);
 
@@ -29,31 +40,57 @@ app.use(metricsMiddleware);
 connectDB();
 
 // -------------------------------------------------------------
-// SRE & Observability Probes
+// SRE & Cloud Support Probes
 // -------------------------------------------------------------
 
 // Kubernetes Liveness Probe: Verifies process is alive and responsive
 app.get("/healthz", (req, res) => {
+  const mem = process.memoryUsage();
   res.status(200).json({
     status: "healthy",
-    uptime: process.uptime(),
+    uptimeSeconds: Math.floor(process.uptime()),
+    podName: process.env.HOSTNAME || os.hostname(),
+    memoryMb: {
+      rss: Math.round(mem.rss / (1024 * 1024)),
+      heapUsed: Math.round(mem.heapUsed / (1024 * 1024)),
+    },
     timestamp: new Date().toISOString()
   });
 });
 
-// Kubernetes Readiness Probe: Verifies MongoDB connectivity before receiving traffic
-app.get("/ready", (req, res) => {
+// Kubernetes Readiness & Support Diagnostics Probe: Checks MongoDB + Redis
+app.get("/ready", async (req, res) => {
   const isDbReady = mongoose.connection.readyState === 1;
+  let dbLatencyMs = null;
+
+  if (isDbReady && mongoose.connection.db) {
+    try {
+      const dbStart = Date.now();
+      await mongoose.connection.db.admin().ping();
+      dbLatencyMs = Date.now() - dbStart;
+    } catch (err) {
+      logger.warn("MongoDB ping failed in /ready probe", { requestId: req.requestId, error: err.message });
+    }
+  }
+
+  const redisStatus = await pingRedis();
+
   if (isDbReady) {
     res.status(200).json({
-      status: "ready",
-      database: "connected",
+      status: redisStatus.status === "connected" ? "ready" : "ready_degraded_cache",
+      dependencies: {
+        database: { provider: "mongodb", status: "connected", latencyMs: dbLatencyMs },
+        cache: { provider: "redis", ...redisStatus }
+      },
       timestamp: new Date().toISOString()
     });
   } else {
     res.status(503).json({
       status: "unready",
-      database: "disconnected",
+      dependencies: {
+        database: { provider: "mongodb", status: "disconnected", latencyMs: null },
+        cache: { provider: "redis", ...redisStatus }
+      },
       timestamp: new Date().toISOString()
     });
   }
@@ -117,7 +154,10 @@ const handleShutdown = (signal) => {
     logger.info("HTTP server closed. Terminating database connections...");
     try {
       await mongoose.connection.close(false);
-      logger.info("MongoDB connection closed cleanly. Process exiting.");
+      if (redisClient && typeof redisClient.quit === "function") {
+        await redisClient.quit().catch(() => {});
+      }
+      logger.info("MongoDB and Redis connections closed cleanly. Process exiting.");
       process.exit(0);
     } catch (err) {
       logger.error("Error closing MongoDB connection during shutdown", { error: err.message });

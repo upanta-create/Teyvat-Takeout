@@ -44,7 +44,7 @@
 | Feature | Implementation | Keywords |
 |---------|---------------|----------|
 | **Real-Time Order Tracking** | Server-Sent Events (SSE) — event-driven streaming, zero-polling | SSE, Event-Driven, WebStreaming |
-| **Distributed Caching** | Redis Cache-Aside pattern, TTL-based invalidation, graceful degradation | Redis, Caching, Performance |
+| **Distributed Caching** | Redis Cache-Aside pattern, TTL + non-blocking `SCAN` invalidation, hit/miss metrics, graceful fail-open | Redis, Caching, Performance |
 | **Full-Text Search** | MongoDB text index with weighted scoring (name 3x, desc 2x, category 1x) | Search, MongoDB Indexes, Query Optimization |
 | **Rate Limiting** | Tiered `express-rate-limit`: 10 auth / 200 public / 30 order / 150 admin per 15min | Security, DDoS Mitigation, API Throttling |
 | **Input Validation** | `express-validator` schema validation on all write endpoints | Input Sanitization, Secure Coding |
@@ -54,12 +54,12 @@
 | **Binary Storage** | GridFS for image files in MongoDB, fallback to CDN URL | GridFS, MongoDB, Binary Storage |
 | **Observability** | Prometheus RED metrics, custom business metrics (`teyvat_orders_total`), Grafana dashboards, alert rules | Prometheus, Grafana, Observability, SRE |
 | **Structured Logging** | Winston JSON logging with log levels, service metadata | Winston, Logging, Structured Logs |
-| **K8s Health Probes** | `/healthz` (liveness) + `/ready` (readiness with DB check) | Kubernetes, Health Probes, SRE |
+| **K8s Health & Support Probes** | `/healthz` (liveness) + `/ready` (MongoDB + Redis latency check) + `X-Request-Id` correlation | Kubernetes, Cloud Support, SRE |
 | **Graceful Shutdown** | SIGTERM/SIGINT handlers with MongoDB drain, 10s force timeout | Zero-Downtime, K8s Rolling Updates |
 | **HPA Autoscaling** | CPU/memory-based Horizontal Pod Autoscaler on backend deployment | HPA, Autoscaling, Kubernetes |
 | **IaC** | Terraform modules — AWS VPC, EKS 1.29, Node Groups, IAM IRSA | Terraform, IaC, AWS, EKS |
 | **Packaging & Delivery** | Enterprise Helm v3 chart with dev/prod values overrides, ServiceMonitor | Helm, Kubernetes, Package Management |
-| **CI/CD Pipeline** | GitHub Actions: lint/build → Trivy CVE scan → GHCR push → EKS rollout | CI/CD, GitHub Actions, Trivy, Security Scanning |
+| **CI/CD Pipeline** | GitHub Actions: tests + Helm lint → Trivy FS & image CVE hard gate → GHCR push → Helm EKS rollout (all 3 tiers) | CI/CD, GitHub Actions, Trivy, Helm |
 
 ---
 
@@ -154,7 +154,11 @@ cd admin && npm install && npm run dev
 - `http_request_errors_total` — Error rate for 4xx/5xx responses
 - `http_active_requests` — In-flight request gauge
 - `teyvat_orders_total` — Business domain orders counter (created/paid/cancelled)
+- `teyvat_redis_cache_hits_total` / `teyvat_redis_cache_misses_total` — Redis Cache-Aside hit/miss counters
 - Node.js runtime defaults: GC, event loop lag, heap memory, CPU
+
+### Cloud & Technical Support Runbook
+See [CLOUD_SUPPORT_RUNBOOK.md](./CLOUD_SUPPORT_RUNBOOK.md) for ALB `502/504` triage, `/ready` dependency checks, `X-Request-Id` log correlation, Redis fail-open debugging, and Helm rollback procedures.
 
 ### Alert Rules
 - `HighErrorRate` — 5xx rate > 5% over 5 minutes

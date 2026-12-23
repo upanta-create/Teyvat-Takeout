@@ -1,5 +1,6 @@
 import Redis from "ioredis";
 import logger from "./logger.js";
+import { cacheHitsCounter, cacheMissesCounter } from "../middleware/metrics.js";
 
 /**
  * Redis Caching Utility — Distributed caching layer for the Teyvat Takeout API.
@@ -7,13 +8,9 @@ import logger from "./logger.js";
  * Features:
  * - Lazy connection with graceful degradation (fails open, never blocks API)
  * - TTL-based cache invalidation
- * - Namespace-based key management for easy group invalidation
+ * - Non-blocking SCAN pattern invalidation (production-safe)
  * - Cache-Aside pattern for food catalog and category lists
- *
- * Cache Namespaces:
- *   food:list        — Full menu catalog (TTL: 5 min)
- *   food:category:*  — Category-filtered food lists (TTL: 5 min)
- *   category:list    — All categories (TTL: 10 min)
+ * - Prometheus cache hit/miss instrumentation
  */
 
 const REDIS_URL = process.env.REDIS_URL || "redis://localhost:6379";
@@ -67,11 +64,20 @@ redisClient = connectRedis();
  * Retrieve a cached value by key. Returns null on miss or Redis error.
  */
 export const cacheGet = async (key) => {
-  if (!redisAvailable || !redisClient) return null;
+  if (!redisAvailable || !redisClient) {
+    cacheMissesCounter.inc();
+    return null;
+  }
   try {
     const data = await redisClient.get(key);
-    return data ? JSON.parse(data) : null;
+    if (data) {
+      cacheHitsCounter.inc();
+      return JSON.parse(data);
+    }
+    cacheMissesCounter.inc();
+    return null;
   } catch (err) {
+    cacheMissesCounter.inc();
     logger.warn("Cache GET failed", { key, error: err.message });
     return null;
   }
@@ -102,23 +108,46 @@ export const cacheDel = async (key) => {
 };
 
 /**
- * Invalidate all cache keys matching a pattern (e.g., "food:*").
- * Used when food/category data is mutated to ensure stale data is cleared.
+ * Invalidate all cache keys matching a pattern (e.g., "food:*") using non-blocking SCAN.
  */
 export const cacheInvalidatePattern = async (pattern) => {
   if (!redisAvailable || !redisClient) return;
   try {
-    const keys = await redisClient.keys(pattern);
-    if (keys.length > 0) {
-      await redisClient.del(...keys);
-      logger.info("Cache invalidated", { pattern, keysDeleted: keys.length });
+    let cursor = "0";
+    let deletedCount = 0;
+    do {
+      const [nextCursor, keys] = await redisClient.scan(cursor, "MATCH", pattern, "COUNT", 100);
+      cursor = nextCursor;
+      if (keys.length > 0) {
+        await redisClient.del(...keys);
+        deletedCount += keys.length;
+      }
+    } while (cursor !== "0");
+
+    if (deletedCount > 0) {
+      logger.info("Cache invalidated", { pattern, keysDeleted: deletedCount });
     }
   } catch (err) {
     logger.warn("Cache pattern invalidation failed", { pattern, error: err.message });
   }
 };
 
-// Cache key constants — centralized to prevent typos
+/**
+ * Health probe for Redis connectivity & round-trip latency (used by /ready diagnostics).
+ */
+export const pingRedis = async () => {
+  if (!redisAvailable || !redisClient) {
+    return { status: "degraded", mode: "fail-open", latencyMs: null };
+  }
+  const start = Date.now();
+  try {
+    await redisClient.ping();
+    return { status: "connected", mode: "distributed", latencyMs: Date.now() - start };
+  } catch (err) {
+    return { status: "degraded", mode: "fail-open", latencyMs: null, error: err.message };
+  }
+};
+
 export const CACHE_KEYS = {
   FOOD_LIST: "food:list",
   CATEGORY_LIST: "category:list",

@@ -54,6 +54,19 @@ export const orderTransactionsCounter = new client.Counter({
   registers: [register]
 });
 
+// 6. Cache Observability Metrics: Redis Hit / Miss Ratio
+export const cacheHitsCounter = new client.Counter({
+  name: "teyvat_redis_cache_hits_total",
+  help: "Total Redis cache hits across catalog and category lookups",
+  registers: [register]
+});
+
+export const cacheMissesCounter = new client.Counter({
+  name: "teyvat_redis_cache_misses_total",
+  help: "Total Redis cache misses requiring MongoDB fallback",
+  registers: [register]
+});
+
 /**
  * Express Middleware tracking request duration, status codes, and RED metrics
  */
