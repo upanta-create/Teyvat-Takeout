@@ -15,11 +15,15 @@ import { streamGridFSImage } from "./utils/gridfs.js";
 import redisClient, { pingRedis } from "./utils/cache.js";
 import logger from "./utils/logger.js";
 import { metricsMiddleware, register } from "./middleware/metrics.js";
+import { stripeWebhook } from "./controllers/orderController.js";
 import { swaggerUi, swaggerSpec } from "./utils/swagger.js";
 
 // Initialize Express server
 const app = express();
 const port = process.env.PORT || 4000;
+
+// Stripe Webhook requires raw body for signature verification (must precede express.json)
+app.post("/api/order/webhook", express.raw({ type: "application/json" }), stripeWebhook);
 
 // Core Middleware
 app.use(express.json());

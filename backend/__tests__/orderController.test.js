@@ -12,9 +12,14 @@ const mockOrderSave = jest.fn().mockResolvedValue({});
 const mockOrderFindById = jest.fn();
 const mockOrderFindByIdAndUpdate = jest.fn().mockResolvedValue({});
 const mockOrderFindByIdAndDelete = jest.fn().mockResolvedValue({});
+const mockOrderFindOneAndUpdate = jest.fn();
 const mockOrderFind = jest.fn();
 const mockUserFindById = jest.fn();
 const mockUserFindByIdAndUpdate = jest.fn().mockResolvedValue({});
+const mockFoodFindOneAndUpdate = jest.fn();
+const mockFoodFindByIdAndUpdate = jest.fn().mockResolvedValue({});
+const mockCacheInvalidatePattern = jest.fn().mockResolvedValue(undefined);
+const mockConstructEvent = jest.fn();
 const mockOrderIncCounter = jest.fn();
 const mockSendOrderConfirmationEmail = jest.fn();
 const mockSendStatusUpdateEmail = jest.fn();
@@ -34,12 +39,25 @@ jest.unstable_mockModule("../models/userModel.js", () => ({
   }
 }));
 
+jest.unstable_mockModule("../models/foodModel.js", () => ({
+  default: {
+    findOneAndUpdate: mockFoodFindOneAndUpdate,
+    findByIdAndUpdate: mockFoodFindByIdAndUpdate
+  }
+}));
+
+jest.unstable_mockModule("../utils/cache.js", () => ({
+  cacheInvalidatePattern: mockCacheInvalidatePattern
+}));
+
 jest.unstable_mockModule("../middleware/metrics.js", () => ({
   orderTransactionsCounter: { inc: mockOrderIncCounter }
 }));
 
 jest.unstable_mockModule("stripe", () => ({
-  default: jest.fn().mockImplementation(() => ({}))
+  default: jest.fn().mockImplementation(() => ({
+    webhooks: { constructEvent: mockConstructEvent }
+  }))
 }));
 
 jest.unstable_mockModule("../utils/logger.js", () => ({
@@ -224,5 +242,76 @@ describe("orderController — updateStatus", () => {
     expect(res.json).toHaveBeenCalledWith(
       expect.objectContaining({ success: true })
     );
+  });
+});
+
+describe("orderController — atomic stock & stripeWebhook", () => {
+  let placeOrder;
+  let stripeWebhook;
+  let OrderModel;
+
+  beforeAll(async () => {
+    const mod = await import("../controllers/orderController.js");
+    placeOrder = mod.placeOrder;
+    stripeWebhook = mod.stripeWebhook;
+    OrderModel = (await import("../models/orderModel.js")).default;
+    OrderModel.findOneAndUpdate = mockOrderFindOneAndUpdate;
+    OrderModel.findById = mockOrderFindById;
+  });
+
+  afterEach(() => jest.clearAllMocks());
+
+  test("rolls back stock and returns 409 when an item is out of stock", async () => {
+    mockFoodFindOneAndUpdate
+      .mockResolvedValueOnce({ _id: "food_1", stock: 8 })
+      .mockResolvedValueOnce(null);
+
+    const req = {
+      body: {
+        userId: "user123",
+        items: [
+          { _id: "food_1", name: "Ramen", price: 250, quantity: 2 },
+          { _id: "food_2", name: "Sushi", price: 400, quantity: 5 }
+        ],
+        amount: 2500,
+        address: { city: "Bengaluru" }
+      }
+    };
+    const res = makeRes();
+
+    await placeOrder(req, res);
+    expect(res.status).toHaveBeenCalledWith(409);
+    expect(mockFoodFindByIdAndUpdate).toHaveBeenCalledWith("food_1", { $inc: { stock: 2 } });
+  });
+
+  test("verifies Stripe webhook signature and idempotently marks order paid", async () => {
+    process.env.STRIPE_WEBHOOK_SECRET = "whsec_test_secret";
+    mockConstructEvent.mockReturnValue({
+      id: "evt_1",
+      type: "checkout.session.completed",
+      data: { object: { metadata: { orderId: "order_99" } } }
+    });
+    mockOrderFindOneAndUpdate.mockResolvedValue({
+      _id: "order_99",
+      userId: "user_99",
+      items: [],
+      amount: 500,
+      address: {},
+      payment: true
+    });
+    mockUserFindById.mockResolvedValue({ email: "buyer@test.com", name: "Buyer" });
+
+    const req = { headers: { "stripe-signature": "sig_valid" }, body: Buffer.from("{}") };
+    const res = makeRes();
+
+    await stripeWebhook(req, res);
+    expect(mockConstructEvent).toHaveBeenCalled();
+    expect(mockOrderFindOneAndUpdate).toHaveBeenCalledWith(
+      { _id: "order_99", payment: false },
+      { $set: { payment: true } },
+      { new: true }
+    );
+    expect(mockOrderIncCounter).toHaveBeenCalledWith({ status: "paid" });
+    expect(res.json).toHaveBeenCalledWith({ received: true });
   });
 });
