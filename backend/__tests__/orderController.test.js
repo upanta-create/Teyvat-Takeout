@@ -1,4 +1,4 @@
-﻿/**
+/**
  * Order Controller — Unit Tests
  *
  * Tests: order placement, payment verification, user order fetch,
@@ -13,6 +13,7 @@ const mockOrderFindById = jest.fn();
 const mockOrderFindByIdAndUpdate = jest.fn().mockResolvedValue({});
 const mockOrderFindByIdAndDelete = jest.fn().mockResolvedValue({});
 const mockOrderFindOneAndUpdate = jest.fn();
+const mockOrderFindOneAndDelete = jest.fn();
 const mockOrderFind = jest.fn();
 const mockUserFindById = jest.fn();
 const mockUserFindByIdAndUpdate = jest.fn().mockResolvedValue({});
@@ -312,6 +313,29 @@ describe("orderController — atomic stock & stripeWebhook", () => {
       { new: true }
     );
     expect(mockOrderIncCounter).toHaveBeenCalledWith({ status: "paid" });
+    expect(res.json).toHaveBeenCalledWith({ received: true });
+  });
+
+  test("restores stock and deletes unpaid order on checkout.session.expired webhook", async () => {
+    process.env.STRIPE_WEBHOOK_SECRET = "whsec_test_secret";
+    mockConstructEvent.mockReturnValue({
+      id: "evt_expired_1",
+      type: "checkout.session.expired",
+      data: { object: { metadata: { orderId: "order_100" } } }
+    });
+    mockOrderFindOneAndDelete.mockResolvedValue({
+      _id: "order_100",
+      items: [{ _id: "food_1", quantity: 3 }]
+    });
+    OrderModel.findOneAndDelete = mockOrderFindOneAndDelete;
+
+    const req = { headers: { "stripe-signature": "sig_valid" }, body: Buffer.from("{}") };
+    const res = makeRes();
+
+    await stripeWebhook(req, res);
+    expect(mockOrderFindOneAndDelete).toHaveBeenCalledWith({ _id: "order_100", payment: false });
+    expect(mockFoodFindByIdAndUpdate).toHaveBeenCalledWith("food_1", { $inc: { stock: 3 } });
+    expect(mockOrderIncCounter).toHaveBeenCalledWith({ status: "cancelled" });
     expect(res.json).toHaveBeenCalledWith({ received: true });
   });
 });
